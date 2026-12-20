@@ -1,0 +1,8 @@
+aiogram
+aiohttp
+beautifulsoup4
+boto3
+google-genai
+pillow
+pydantic
+python-dotenv
