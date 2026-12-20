@@ -1,0 +1,14 @@
+# Перейменуй цей файл на .env (з крапкою на початку, без .txt) і поклади поруч з unified_bot.py.
+# Впиши свої значення після "=" без лапок і без пробілів. Нікому не показуй цей файл.
+TG_BOT_TOKEN=
+ADMIN_ID=
+GEMINI_API_KEY=
+CF_ACCOUNT_ID=
+CF_API_TOKEN=
+META_ACCESS_TOKEN=
+IG_USER_ID=
+META_GRAPH_VERSION=v25.0
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=
+R2_BUCKET_NAME=
+R2_PUBLIC_BASE_URL=https://pub-ТВІЙ_КОД.r2.dev
