@@ -10,6 +10,7 @@
     R2_ACCESS_KEY_ID=...        R2_SECRET_ACCESS_KEY=...
     R2_BUCKET_NAME=...          R2_PUBLIC_BASE_URL=https://pub-....r2.dev
     (необов'язково) GEMINI_TEXT_MODEL=gemini-3.5-flash-lite  GEMINI_FALLBACK_MODELS=gemini-3.8-flash,gemini-3.1-flash-lite
+    (необов'язково) SESSION_MINUTES=40
 """
 import asyncio
 import base64
@@ -17,6 +18,7 @@ import html
 import json
 import os
 import re
+import time
 import uuid
 from io import BytesIO
 
@@ -46,10 +48,14 @@ except ImportError:
 
 
 def need(name: str) -> str:
-    value = os.getenv(name)
+    value = (os.getenv(name) or "").strip()
     if not value:
-        raise SystemExit(f"Немає змінної {name}. Додай її у файл .env")
+        raise SystemExit(f"Немає змінної {name}. Додай її у файл .env або в GitHub Secrets.")
     return value
+
+
+def opt(name: str, default: str) -> str:
+    return (os.getenv(name) or "").strip() or default
 
 
 # ================= НАЛАШТУВАННЯ =================
@@ -65,9 +71,14 @@ R2_ACCESS_KEY_ID = need("R2_ACCESS_KEY_ID")
 R2_SECRET_ACCESS_KEY = need("R2_SECRET_ACCESS_KEY")
 R2_BUCKET_NAME = need("R2_BUCKET_NAME")
 R2_PUBLIC_BASE_URL = need("R2_PUBLIC_BASE_URL").rstrip("/")
-GRAPH_VERSION = os.getenv("META_GRAPH_VERSION", "v25.0")
+GRAPH_VERSION = opt("META_GRAPH_VERSION", "v25.0")
 
-GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite")
+GEMINI_TEXT_MODEL = opt("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite")
+try:
+    SESSION_MINUTES = max(0, int(opt("SESSION_MINUTES", "0")))
+except ValueError:
+    SESSION_MINUTES = 40
+
 N_VARIANTS = 9
 STYLE_SUFFIX = (
     ", photorealistic, natural lighting, shot on 35mm lens, calm uncluttered lower third, "
@@ -94,7 +105,27 @@ if ver_match and int(ver_match.group(1)) < 22:
 USER_SESSIONS = {}
 LAST_ERRORS = []
 FETCH_NOTE = ""
+STARTED_AT = 0.0
+STOPPING = False
 os.makedirs("temp_images", exist_ok=True)
+
+
+async def request_stop():
+    global STOPPING
+    if STOPPING:
+        return
+    STOPPING = True
+    try:
+        await dp.stop_polling()
+    except RuntimeError:
+        pass
+
+
+async def safe_answer(callback: CallbackQuery, text: str = None, show_alert: bool = False):
+    try:
+        await callback.answer(text, show_alert=show_alert)
+    except Exception as e:
+        print(f"callback.answer проігноровано: {e}")
 
 
 async def fetch_url_context(text: str) -> str:
@@ -169,7 +200,7 @@ def prompt_rules(count: int, focus: str) -> str:
 
 GEMINI_MODELS = [GEMINI_TEXT_MODEL] + [
     m.strip()
-    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash,gemini-3.1-flash-lite").split(",")
+    for m in opt("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash,gemini-3.1-flash-lite").split(",")
     if m.strip() and m.strip() != GEMINI_TEXT_MODEL
 ]
 TRANSIENT = (
@@ -346,6 +377,7 @@ def load_font(paths: list, size: int):
             return ImageFont.truetype(p, size)
         except OSError:
             continue
+    print("⚠️ Не знайдено системний TTF-шрифт, використовую базовий (кирилиця може не відображатися).")
     return ImageFont.load_default()
 
 
@@ -819,7 +851,8 @@ async def next_post(message: Message):
     global GID
     if not STATE["posts"]:
         STATE["post"] = None
-        await message.answer("🏁 Усі публікації опрацьовано.")
+        tail = " Надішли /stop, щоб вимкнути бота й зекономити хвилини." if SESSION_MINUTES > 0 else ""
+        await message.answer(f"🏁 Усі публікації опрацьовано.{tail}")
         return
     events = STATE["posts"].pop(0)
     GID += 1
@@ -896,15 +929,22 @@ async def handle_event(message: Message):
     raw_text = message.text or message.caption
     if not raw_text:
         return
+    if raw_text.startswith("/stop"):
+        if message.date and message.date.timestamp() < STARTED_AT - 5:
+            return
+        await message.answer("🔴 Зупиняю бота. Щоб запустити знову — натисни Run workflow на GitHub.")
+        asyncio.create_task(request_stop())
+        return
     if raw_text.startswith("/reset"):
         STATE.update({"selected": {}, "queue": [], "cur": None, "busy": False, "done": [], "posts": [], "post": None})
         STATE.pop("retry_ev", None)
         await message.answer("Чергу й вибір скинуто.")
         return
     if raw_text.startswith("/"):
+        stop_hint = " Команда /stop завершує сеанс на GitHub." if SESSION_MINUTES > 0 else ""
         await message.answer(
             "Привіт! Вранці я надішлю дайджест: відміть кнопками потрібні події й натисни «Надіслати вибрані». "
-            "Або надішли мені текст однієї події. Команда /reset скидає чергу."
+            f"Або надішли мені текст однієї події. Команда /reset скидає чергу.{stop_hint}"
         )
         return
     STATE["queue"].append({"raw": raw_text, "pos": 1, "total": 1})
@@ -918,16 +958,16 @@ async def handle_event(message: Message):
 async def handle_retry_event(callback: CallbackQuery):
     ev = STATE.pop("retry_ev", None)
     if not ev:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
-    await callback.answer("Пробую ще раз...")
+    await safe_answer(callback, "Пробую ще раз...")
     await start_event(callback.message, ev)
 
 
 @dp.callback_query(F.data == "skipfail", F.from_user.id == ADMIN_ID)
 async def handle_skip_failed(callback: CallbackQuery):
     STATE.pop("retry_ev", None)
-    await callback.answer("Пропускаю подію")
+    await safe_answer(callback, "Пропускаю подію")
     await advance(callback.message)
 
 
@@ -938,7 +978,7 @@ async def handle_toggle(callback: CallbackQuery):
     key = f"{mid}:{n}"
     line = parse_event_line(callback.message.html_text or "", n)
     if line is None:
-        await callback.answer("Не знайшов цю подію в повідомленні.", show_alert=True)
+        await safe_answer(callback, "Не знайшов цю подію в повідомленні.", show_alert=True)
         return
     if key in STATE["selected"]:
         del STATE["selected"][key]
@@ -948,13 +988,13 @@ async def handle_toggle(callback: CallbackQuery):
         await callback.message.edit_reply_markup(reply_markup=digest_markup(callback.message.reply_markup, mid))
     except Exception as e:
         print(f"Не вдалося оновити кнопки: {e}")
-    await callback.answer(f"Обрано подій: {len(STATE['selected'])}")
+    await safe_answer(callback, f"Обрано подій: {len(STATE['selected'])}")
 
 
 @dp.callback_query(F.data == "sendsel", F.from_user.id == ADMIN_ID)
 async def handle_sendsel(callback: CallbackQuery):
     if not STATE["selected"]:
-        await callback.answer("Спершу відміть події кнопками з номерами.", show_alert=True)
+        await safe_answer(callback, "Спершу відміть події кнопками з номерами.", show_alert=True)
         return
     items = sorted(STATE["selected"].values(), key=lambda x: x["n"])
     STATE["selected"] = {}
@@ -965,7 +1005,7 @@ async def handle_sendsel(callback: CallbackQuery):
             reply_markup=digest_markup(callback.message.reply_markup, callback.message.message_id))
     except Exception as e:
         print(f"Не вдалося оновити кнопки: {e}")
-    await callback.answer(f"Беру в роботу: {len(items)}")
+    await safe_answer(callback, f"Беру в роботу: {len(items)}")
     if STATE["busy"]:
         await callback.message.answer(f"Додав {len(items)} до черги.")
         return
@@ -979,12 +1019,12 @@ async def handle_pick(callback: CallbackQuery):
     gen, no = int(gen), int(no)
     cur = active_cur(gen)
     if not cur or cur["finished"] or no not in cur["paths"]:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
     if no in cur["picks"]:
         cur["picks"].remove(no)
     elif len(cur["picks"]) >= MAX_PICKS:
-        await callback.answer(f"Можна обрати до {MAX_PICKS} фото. Зніми одне.", show_alert=True)
+        await safe_answer(callback, f"Можна обрати до {MAX_PICKS} фото. Зніми одне.", show_alert=True)
         return
     else:
         cur["picks"].append(no)
@@ -992,19 +1032,19 @@ async def handle_pick(callback: CallbackQuery):
         await callback.message.edit_reply_markup(reply_markup=pick_markup(callback.message.reply_markup, cur))
     except Exception as e:
         print(f"Не вдалося оновити кнопки: {e}")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("more_"), F.from_user.id == ADMIN_ID)
 async def handle_more(callback: CallbackQuery):
     cur = active_cur(int(callback.data.split("_")[1]))
     if not cur or cur["finished"]:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
     if cur["generating"]:
-        await callback.answer("Ще генерую попередні фото, зачекай.")
+        await safe_answer(callback, "Ще генерую попередні фото, зачекай.")
         return
-    await callback.answer(f"Генерую ще {BATCH}...")
+    await safe_answer(callback, f"Генерую ще {BATCH}...")
     await send_batch(callback.message)
 
 
@@ -1012,13 +1052,13 @@ async def handle_more(callback: CallbackQuery):
 async def handle_done(callback: CallbackQuery):
     cur = active_cur(int(callback.data.split("_")[1]))
     if not cur or cur["finished"]:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
     if not cur["picks"]:
-        await callback.answer("Обери хоча б одне фото.", show_alert=True)
+        await safe_answer(callback, "Обери хоча б одне фото.", show_alert=True)
         return
     cur["finished"] = True
-    await callback.answer("Накладаю текст...")
+    await safe_answer(callback, "Накладаю текст...")
     await finish_event(callback.message, cur)
     await advance(callback.message)
 
@@ -1027,10 +1067,10 @@ async def handle_done(callback: CallbackQuery):
 async def handle_skip_event(callback: CallbackQuery):
     cur = active_cur(int(callback.data.split("_")[1]))
     if not cur or cur["finished"]:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
     cur["finished"] = True
-    await callback.answer("Пропускаю подію")
+    await safe_answer(callback, "Пропускаю подію")
     await callback.message.answer(f"⏭ Подію {cur['pos']}/{cur['total']} пропущено.")
     await advance(callback.message)
 
@@ -1040,11 +1080,11 @@ async def handle_collage(callback: CallbackQuery):
     _, gid, k = callback.data.split("_")
     post = active_post(int(gid))
     if not post or int(k) not in post.get("collages", {}):
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
     post["images"] = [post["collages"][int(k)]]
     post["caption"] = combined_caption(post["events"]) if post["mode"] == "events" else post["events"][0]["data"]["caption"]
-    await callback.answer(f"Колаж №{k}")
+    await safe_answer(callback, f"Колаж №{k}")
     await show_publish(callback.message, post)
 
 
@@ -1052,9 +1092,9 @@ async def handle_collage(callback: CallbackQuery):
 async def handle_no_collage(callback: CallbackQuery):
     post = active_post(int(callback.data.split("_")[1]))
     if not post:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
-    await callback.answer("Без колажу")
+    await safe_answer(callback, "Без колажу")
     if post["mode"] == "events":
         post["done"] = True
         STATE["posts"] = [[e] for e in post["events"]] + STATE["posts"]
@@ -1069,9 +1109,9 @@ async def handle_no_collage(callback: CallbackQuery):
 async def handle_recollage(callback: CallbackQuery):
     post = active_post(int(callback.data.split("_")[1]))
     if not post:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
-    await callback.answer("Показую варіанти колажу")
+    await safe_answer(callback, "Показую варіанти колажу")
     await offer_collage(callback.message, post)
 
 
@@ -1079,10 +1119,10 @@ async def handle_recollage(callback: CallbackQuery):
 async def handle_skip_post(callback: CallbackQuery):
     post = active_post(int(callback.data.split("_")[1]))
     if not post:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
     post["done"] = True
-    await callback.answer("Пропускаю")
+    await safe_answer(callback, "Пропускаю")
     await callback.message.answer("⏭ Публікацію пропущено.")
     await next_post(callback.message)
 
@@ -1091,13 +1131,13 @@ async def handle_skip_post(callback: CallbackQuery):
 async def handle_publish(callback: CallbackQuery):
     post = active_post(int(callback.data.split("_")[1]))
     if not post or not post["images"]:
-        await callback.answer(STALE, show_alert=True)
+        await safe_answer(callback, STALE, show_alert=True)
         return
     if post["publishing"]:
-        await callback.answer("Вже публікую, зачекай.")
+        await safe_answer(callback, "Вже публікую, зачекай.")
         return
     post["publishing"] = True
-    await callback.answer("Завантажую в R2 і публікую в Instagram...")
+    await safe_answer(callback, "Завантажую в R2 і публікую в Instagram...")
     status = await callback.message.answer("☁️ Завантажую зображення в R2 та відправляю в Instagram...")
     keys = []
     try:
@@ -1115,15 +1155,56 @@ async def handle_publish(callback: CallbackQuery):
         text = str(e)
         hint = ""
         if "190" in text or "OAuthException" in text or "expired" in text.lower():
-            hint = "\n\n🔑 Схоже, токен Meta прострочений (діє 60 днів). Створи новий і заміни META_ACCESS_TOKEN у .env."
+            hint = "\n\n🔑 Схоже, токен Meta прострочений (діє 60 днів). Створи новий і заміни META_ACCESS_TOKEN у .env або GitHub Secrets."
         await status.edit_text(f"❌ Помилка публікації:\n{text[:600]}{hint}\n\nМожна натиснути «Опублікувати» ще раз.")
         return
     await next_post(callback.message)
 
 
+async def session_timer(minutes: int):
+    if minutes > 5:
+        await asyncio.sleep((minutes - 5) * 60)
+        try:
+            await bot.send_message(ADMIN_ID, "⏳ Залишилось 5 хвилин до автовимкнення бота на GitHub.")
+        except Exception as e:
+            print(f"Не вдалося надіслати попередження: {e}")
+        await asyncio.sleep(5 * 60)
+    else:
+        await asyncio.sleep(minutes * 60)
+    try:
+        await bot.send_message(ADMIN_ID, "🔴 Час сеансу вичерпано — бот вимкнувся.")
+    except Exception as e:
+        print(f"Не вдалося надіслати повідомлення про зупинку: {e}")
+    await request_stop()
+
+
 async def main():
-    print("Єдиний бот запущено. Чекаю на події з дайджесту...")
-    await dp.start_polling(bot)
+    global STARTED_AT
+    STARTED_AT = time.time()
+    await bot.delete_webhook(drop_pending_updates=False)
+    timer_task = None
+    if SESSION_MINUTES > 0:
+        print(f"Єдиний бот запущено (сеанс на {SESSION_MINUTES} хв). Чекаю на події з дайджесту...")
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"🟢 Бот запущено на GitHub (сеанс на {SESSION_MINUTES} хв).\n"
+                "Коли завершиш — надішли /stop, щоб зекономити хвилини.",
+            )
+        except Exception as e:
+            print(f"Не вдалося надіслати стартове повідомлення: {e}")
+        timer_task = asyncio.create_task(session_timer(SESSION_MINUTES))
+    else:
+        print("Єдиний бот запущено. Чекаю на події з дайджесту...")
+    try:
+        await dp.start_polling(bot)
+    finally:
+        if timer_task and not timer_task.done():
+            timer_task.cancel()
+            try:
+                await timer_task
+            except asyncio.CancelledError:
+                pass
 
 
 if __name__ == "__main__":
